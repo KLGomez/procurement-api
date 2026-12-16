@@ -177,7 +177,9 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
     async def login(request: Request):
         if mode != "google":
             raise HTTPException(404, "Modo no habilitado.")
-        return await oauth.google.authorize_redirect(request, origin + "/api/auth/google/callback")
+        return await oauth.google.authorize_redirect(
+            request, origin + "/api/auth/google/callback", prompt="select_account"
+        )
 
     @app.get("/api/auth/google/callback")
     async def callback(request: Request):

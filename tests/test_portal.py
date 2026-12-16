@@ -93,6 +93,20 @@ class PortalTest(CatalogTest):
         self.assertIsNone(role_for({"sub": "another-subject", "email_verified": True}, roles))
         self.assertEqual(role_for({"sub": "google-subject", "email_verified": True}, roles), "buyer")
 
+    def test_google_login_requests_account_selection(self):
+        from unittest.mock import patch
+        from fastapi.responses import RedirectResponse
+
+        origin = "https://demo.example"
+        app = create_app(self.db, mode="google", origin=origin, secret="b"*48,
+                         google_id="dummy", google_secret="dummy", roles={})
+        with patch("authlib.integrations.starlette_client.apps.StarletteOAuth2App.authorize_redirect",
+                   return_value=RedirectResponse("https://accounts.google.com")) as login:
+            response = TestClient(app, base_url=origin).get("/api/auth/google", follow_redirects=False)
+            self.assertEqual(response.status_code, 307)
+            self.assertEqual(login.await_args.args[1], origin + "/api/auth/google/callback")
+            self.assertEqual(login.await_args.kwargs.get("prompt"), "select_account")
+
     def test_demo_inaccessible_in_google_mode(self):
         app = create_app(self.db, mode="google", origin="https://demo.example", secret="b"*48, google_id="dummy", google_secret="dummy", roles={"id":"buyer"})
         api = TestClient(app, base_url="https://demo.example", headers={"origin":"https://demo.example"})
