@@ -2,7 +2,7 @@
 import re
 from typing import TypedDict
 
-import duckdb
+from app.analytics import spend
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -98,14 +98,3 @@ def workflow(api, saver, extractor=demo_parse):
                                 {"issue":"simulate_order","stop":END})
     graph.add_edge("simulate_order", END)
     return graph.compile(checkpointer=saver)
-
-
-def spend(orders):
-    unique = {o["id"]: o for o in orders if o.get("simulated") is True}
-    with duckdb.connect() as conn:
-        conn.execute("CREATE TABLE demo_orders (supplier VARCHAR, currency VARCHAR, total_cents BIGINT)")
-        if unique:
-            conn.executemany("INSERT INTO demo_orders VALUES (?, ?, ?)",
-                             [(x["supplier"], x["currency"], x["total_cents"]) for x in unique.values()])
-        rows = conn.execute("SELECT supplier, currency, count(*), sum(total_cents) FROM demo_orders GROUP BY supplier,currency ORDER BY supplier,currency").fetchall()
-    return [dict(zip(["supplier","currency","orders","total_cents"], row)) for row in rows]

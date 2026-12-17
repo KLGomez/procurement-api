@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -10,12 +11,10 @@ from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
-from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
 from typing import Literal, TypedDict
 
-from app.agent_flow import Intake, demo_parse, spend
 from app.main import DecisionBody, RequestBody, Store, compare, event, require_status
 
 
@@ -39,6 +38,8 @@ class LoginDemo(BaseModel):
 
 
 def validate_request(state):
+    from app.agent_flow import Intake, demo_parse
+
     try:
         incoming = dict(state["input"])
         parsed = Intake.model_validate(demo_parse(incoming.pop("text")))
@@ -53,7 +54,10 @@ def evaluate_quotes(state):
     return {"quotes": quotes, "recommendation": recommendation}
 
 
+@lru_cache(maxsize=1)
 def build_graph():
+    from langgraph.graph import END, START, StateGraph
+
     graph = StateGraph(FlowState)
     graph.add_node("intake", validate_request)
     graph.add_node("compare_and_apply_policy", evaluate_quotes)
@@ -69,6 +73,19 @@ DEMO = {
 }
 ROLES = {"buyer", "approver"}
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def actor_event(name, actor, **details):
+    return event(name, actor=actor["name"], actor_id=actor["id"],
+                 actor_role=actor["role"], **details)
+
+
+def total_spend(records):
+    orders = [r["order"] for r in records if r.get("order")]
+    if not orders:
+        return []
+    from app.analytics import spend
+    return spend(orders)
 
 
 def role_for(claims, roles):
@@ -107,7 +124,6 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
                        client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256"})
     store = Store(db_path or os.getenv("DATABASE_URL") or Path("procurement-web.db"))
     store.initialize()
-    graph = build_graph()
     app = FastAPI(title="Procurement Orchestrator", version="0.4.0-rc.1", docs_url=None, redoc_url=None)
     app.add_middleware(SessionMiddleware, secret_key=secret, session_cookie="procurement_session",
                        https_only=origin_url.scheme == "https", same_site="lax", max_age=3600)
@@ -200,6 +216,11 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
         request.session["identity"] = {"id":"google:"+claims["sub"],"name":str(claims.get("name") or "Usuario")[:80],"role":role}
         return RedirectResponse("/", status_code=303)
 
+    @app.get("/api/dashboard")
+    def dashboard(request: Request):
+        records = cases(identity(request))
+        return {"records": records[:100], "spend": total_spend(records)}
+
     @app.get("/api/requests")
     def list_requests(request: Request):
         return cases(identity(request))[:100]
@@ -211,11 +232,11 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
     @app.post("/api/requests", status_code=201)
     def create_request(body: IntakeBody, request: Request):
         actor = identity(request, "buyer")
-        result = graph.invoke({"input":body.model_dump()})
+        result = build_graph().invoke({"input":body.model_dump()})
         chosen = result["recommendation"]
         record = {"id":str(uuid4()),"status":"AWAITING_APPROVAL" if chosen else "NO_ELIGIBLE_QUOTE",
                   "requested_by":actor["id"],"request":result["request"],"quotes":result["quotes"],
-                  "recommendation":chosen,"order":None,"events":[event("REQUESTED", actor=actor["name"]),
+                  "recommendation":chosen,"order":None,"events":[actor_event("REQUESTED", actor),
                   event("EVALUATED", actor="LangGraph / política", eligible=chosen is not None)]}
         store.insert(record)
         return record
@@ -229,7 +250,7 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
                 raise HTTPException(403, "No podés aprobar tu propia solicitud.")
             require_status(record, "AWAITING_APPROVAL")
             record["status"] = "APPROVED" if body.approve else "REJECTED"
-            record["events"].append(event(record["status"], reason=body.reason, actor=actor["name"], actor_id=actor["id"]))
+            record["events"].append(actor_event(record["status"], actor, reason=body.reason))
             return record
         return store.change(rid, change)
 
@@ -246,12 +267,12 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
                                "total_cents":quote["total_cents"],"currency":quote["currency"],"quantity":data["quantity"],
                                "item":data["item"],"simulated":True}
             record["status"] = "ORDERED"
-            record["events"].append(event("ORDERED", actor=actor["name"]))
+            record["events"].append(actor_event("ORDERED", actor))
             return record["order"]
         return store.change(rid, change)
 
     @app.get("/api/spend")
     def spending(request: Request):
-        return spend([r["order"] for r in cases(identity(request)) if r.get("order")])
+        return total_spend(cases(identity(request)))
 
     return app

@@ -1,4 +1,5 @@
 import os
+import time
 
 import httpx
 from fastapi import HTTPException
@@ -16,7 +17,18 @@ class Offer(BaseModel):
 def offers() -> list[Offer]:
     base = os.getenv("QUOTES_URL", "http://127.0.0.1:8001").rstrip("/")
     try:
-        response = httpx.get(base + "/v1/catalog/notebooks", timeout=10)
+        # Render puede tardar cerca de un minuto en reactivar el catálogo.
+        # Solo se repite el GET, nunca la creación de la solicitud.
+        for attempt, seconds in enumerate((12, 62)):
+            try:
+                response = httpx.get(base + "/v1/catalog/notebooks",
+                                     timeout=httpx.Timeout(seconds, connect=5))
+                if attempt or response.status_code not in (502, 503, 504):
+                    break
+            except (httpx.TimeoutException, httpx.ConnectError):
+                if attempt:
+                    raise
+            time.sleep(1)
         response.raise_for_status()
         return TypeAdapter(list[Offer]).validate_json(response.content)
     except (httpx.HTTPError, ValueError) as exc:

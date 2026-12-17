@@ -51,6 +51,13 @@ class PortalTest(CatalogTest):
         audit = renewed.get(f"/api/requests/{rid}").json()["events"]
         self.assertEqual([e["event"] for e in audit], ["REQUESTED", "EVALUATED", "APPROVED", "ORDERED"])
         self.assertEqual(audit[2]["actor"], "Aprobador demo")
+        self.assertEqual([(e.get("actor_role"), e.get("actor_id")) for e in audit], [
+            ("buyer", "demo:buyer"), (None, None), ("approver", "demo:approver"),
+            ("buyer", "demo:buyer")])
+        self.assertEqual(self.client().get("/api/dashboard").status_code, 401)
+        dashboard = renewed.get("/api/dashboard").json()
+        self.assertEqual(dashboard["records"][0]["events"], audit)
+        self.assertEqual(dashboard["spend"], renewed.get("/api/spend").json())
         self.assertEqual(renewed.get("/api/spend").json()[0]["total_cents"], 1_600_000)
 
     def test_no_self_approval_even_after_role_change(self):
@@ -80,6 +87,20 @@ class PortalTest(CatalogTest):
                     "text": "20 notebooks", "budget_cents": 1700000, "max_delivery_days": 10})
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(self.buyer.get("/api/requests").json(), [])
+
+    def test_catalog_startup_retries_only_the_read(self):
+        import httpx
+        from unittest.mock import patch
+
+        self.login(self.buyer, "buyer")
+        request = httpx.Request("GET", "https://example.test/catalog")
+        ready = httpx.Response(200, request=request, json=[
+            dict(supplier="Andes Hardware", unit_cents=80000, delivery_days=5, approved=True)])
+        with patch("app.catalog.httpx.get", side_effect=[
+                httpx.Response(503, request=request), ready]) as get:
+            record = self.create(self.buyer)
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual([r["id"] for r in self.buyer.get("/api/requests").json()], [record["id"]])
 
     def test_csrf_and_input_guard(self):
         self.assertEqual(self.buyer.post("/api/auth/demo", json={"role": "buyer"}, headers={"origin": "http://invalid.example"}).status_code, 403)
