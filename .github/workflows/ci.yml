@@ -31,8 +31,10 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Pruebas de API con SQLite
         run: python -m unittest discover -s tests -v
-      - name: Pruebas de persistencia y transiciones con PostgreSQL
-        run: python -m unittest discover -s tests -p test_workflow.py -v
+      - name: Pruebas de persistencia y portal con PostgreSQL
+        run: |
+          python -m unittest discover -s tests -p test_workflow.py -v
+          python -m unittest discover -s tests -p test_portal.py -v
         env:
           TEST_DATABASE_URL: postgresql://procurement:local_ci_only@localhost:5432/procurement_test
       - run: docker build -t procurement-api:ci .
