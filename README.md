@@ -84,3 +84,7 @@ python -m unittest discover -s tests -v
 ## Despliegue opcional
 
 Usar el `Dockerfile` (imagen `python:3.12-slim-bookworm`, usuario no root `appuser` UID `10001`, puerto `${PORT:-8000}`) en Render u otro PaaS Docker con ruta de salud `/api/health`. Configurar `DATABASE_URL` (PostgreSQL con TLS, ej. Neon), `QUOTES_URL` (HTTPS), `PROCUREMENT_AUTH_MODE=google`, `PROCUREMENT_ORIGIN` (HTTPS exacto del portal), credenciales Google y `PROCUREMENT_GOOGLE_ROLES` solo en el servidor. No publicar el modo `demo` ni `app.main`. Si el catálogo gratuito está despertando y responde `503`, esperar y reintentar.
+
+## Licencia
+
+Este proyecto se distribuye bajo la licencia [MIT](LICENSE).
