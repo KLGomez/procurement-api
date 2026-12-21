@@ -1,21 +1,24 @@
 """Authenticated browser entry point. All orders and suppliers are synthetic."""
+import html
 import json
 import os
 import secrets
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
-from typing import Literal, TypedDict
 
-from app.main import DecisionBody, RequestBody, Store, compare, event, require_status
+from app.domain import DecisionBody, RequestBody, compare, event, require_status
+from app.rag import PolicyAssistant, PolicyQuestionBody
+from app.store import Store
 
 
 class IntakeBody(BaseModel):
@@ -67,6 +70,11 @@ def build_graph():
     return graph.compile()
 
 
+@lru_cache(maxsize=1)
+def get_policy_assistant() -> PolicyAssistant:
+    return PolicyAssistant()
+
+
 DEMO = {
     "buyer": {"id": "demo:buyer", "name": "Comprador demo", "role": "buyer"},
     "approver": {"id": "demo:approver", "name": "Aprobador demo", "role": "approver"},
@@ -76,12 +84,16 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 def actor_event(name, actor, **details):
-    return event(name, actor=actor["name"], actor_id=actor["id"],
-                 actor_role=actor["role"], **details)
+    return event(
+        name,
+        actor=actor["name"],
+        actor_id=actor["id"],
+        actor_role=actor["role"],
+        **details,
+    )
 
 
-def total_spend(records):
-    orders = [r["order"] for r in records if r.get("order")]
+def total_spend(orders):
     if not orders:
         return []
     from app.analytics import spend
@@ -96,7 +108,40 @@ def role_for(claims, roles):
     return role if role in ROLES else None
 
 
-def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=None, google_secret=None, roles=None):
+def _unassigned_role_response(request: Request, subject: str):
+    detail = (
+        "Tu cuenta no tiene un rol habilitado. "
+        "Compartí este identificador con quien administre la demo."
+    )
+    accept = request.headers.get("accept", "")
+    if "text/html" in accept and "application/json" not in accept:
+        safe_subject = html.escape(subject)
+        safe_detail = html.escape(detail)
+        body = (
+            "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Acceso pendiente · Orquestador de compras</title></head>"
+            "<body style='font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 20px;color:#182534'>"
+            "<h1>Acceso pendiente</h1>"
+            f"<p>{safe_detail}</p>"
+            f"<p><strong>Identificador Google:</strong> <code>{safe_subject}</code></p>"
+            "<p><a href='/'>Volver al portal</a></p></body></html>"
+        )
+        return HTMLResponse(body, status_code=403)
+    return JSONResponse({"detail": detail, "google_subject": subject}, status_code=403)
+
+
+def create_app(
+    db_path=None,
+    *,
+    mode=None,
+    origin=None,
+    secret=None,
+    google_id=None,
+    google_secret=None,
+    roles=None,
+    policy_assistant=None,
+):
     mode = mode or os.getenv("PROCUREMENT_AUTH_MODE", "google")
     origin = (origin or os.getenv("PROCUREMENT_ORIGIN", "http://127.0.0.1:5173")).rstrip("/")
     origin_url = urlsplit(origin)
@@ -111,7 +156,9 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
         raise RuntimeError("Definí PROCUREMENT_SESSION_SECRET (mínimo 32 caracteres aleatorios).")
     secret = secret or secrets.token_urlsafe(48)
     roles = roles if roles is not None else json.loads(os.getenv("PROCUREMENT_GOOGLE_ROLES", "{}"))
-    if not isinstance(roles, dict) or any(not isinstance(k, str) or v not in ROLES for k, v in roles.items()):
+    if not isinstance(roles, dict) or any(
+        not isinstance(k, str) or not k.strip() or v not in ROLES for k, v in roles.items()
+    ):
         raise RuntimeError("PROCUREMENT_GOOGLE_ROLES debe mapear identificadores Google a buyer o approver.")
     oauth = OAuth()
     if mode == "google":
@@ -119,22 +166,37 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
         google_secret = google_secret or os.getenv("GOOGLE_CLIENT_SECRET")
         if not google_id or not google_secret:
             raise RuntimeError("Configurá GOOGLE_CLIENT_ID y GOOGLE_CLIENT_SECRET.")
-        oauth.register("google", client_id=google_id, client_secret=google_secret,
-                       server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-                       client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256"})
+        oauth.register(
+            "google",
+            client_id=google_id,
+            client_secret=google_secret,
+            server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+            client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256"},
+        )
     store = Store(db_path or os.getenv("DATABASE_URL") or Path("procurement-web.db"))
     store.initialize()
-    app = FastAPI(title="Procurement Orchestrator", version="0.4.0-rc.1", docs_url=None, redoc_url=None)
-    app.add_middleware(SessionMiddleware, secret_key=secret, session_cookie="procurement_session",
-                       https_only=origin_url.scheme == "https", same_site="lax", max_age=3600)
+    assistant = policy_assistant if policy_assistant is not None else get_policy_assistant()
+    app = FastAPI(title="Procurement Orchestrator", version="0.5.0", docs_url=None, redoc_url=None)
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=secret,
+        session_cookie="procurement_session",
+        https_only=origin_url.scheme == "https",
+        same_site="lax",
+        max_age=3600,
+    )
 
     @app.middleware("http")
     async def protect_origin(request: Request, call_next):
         if mode == "demo" and (request.client is None or request.client.host not in LOOPBACK):
-            return JSONResponse({"detail":"La demo está restringida a la computadora local."}, status_code=403)
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != origin:
-            return JSONResponse({"detail":"Origen no permitido."}, status_code=403)
-        response = await call_next(request)
+            response = JSONResponse({"detail": "La demo está restringida a la computadora local."}, status_code=403)
+        elif request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != origin:
+            response = JSONResponse({"detail": "Origen no permitido."}, status_code=403)
+        else:
+            response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -156,25 +218,18 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
             raise HTTPException(404, "Solicitud no encontrada.")
         return record
 
-    def cases(actor):
-        with store.transaction() as conn:
-            records = [json.loads(x[0]) for x in store.query(conn, "SELECT payload FROM procurement_case")]
-        return sorted((r for r in records if r.get("requested_by") and
-                       (actor["role"] == "approver" or r["requested_by"] == actor["id"])),
-                      key=lambda r:r["events"][0]["at"], reverse=True)
-
     @app.get("/api/health")
     def health():
-        return {"status":"ok", "simulation":True}
+        return {"status": "ok", "simulation": True}
 
     @app.get("/api/auth/session")
     def session(request: Request):
         if not request.session.get("identity"):
-            return {"user":None, "mode":mode}
+            return {"user": None, "mode": mode}
         try:
-            return {"user":identity(request), "mode":mode}
+            return {"user": identity(request), "mode": mode}
         except HTTPException:
-            return {"user":None, "mode":mode}
+            return {"user": None, "mode": mode}
 
     @app.post("/api/auth/demo")
     def demo_login(body: LoginDemo, request: Request):
@@ -182,12 +237,12 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
             raise HTTPException(404, "Modo no habilitado.")
         request.session.clear()
         request.session["identity"] = DEMO[body.role]
-        return {"user":DEMO[body.role], "mode":mode}
+        return {"user": DEMO[body.role], "mode": mode}
 
     @app.post("/api/auth/logout")
     def logout(request: Request):
         request.session.clear()
-        return {"user":None, "mode":mode}
+        return {"user": None, "mode": mode}
 
     @app.get("/api/auth/google")
     async def login(request: Request):
@@ -209,21 +264,27 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
         role = role_for(claims, roles)
         if not role:
             if claims.get("email_verified") is True and isinstance(claims.get("sub"), str):
-                return JSONResponse({"detail":"Tu cuenta no tiene un rol habilitado. Compartí este identificador con quien administre la demo.",
-                                     "google_subject":claims["sub"]}, status_code=403)
+                return _unassigned_role_response(request, claims["sub"])
             raise HTTPException(403, "La identidad de Google no tiene un rol habilitado.")
         request.session.clear()
-        request.session["identity"] = {"id":"google:"+claims["sub"],"name":str(claims.get("name") or "Usuario")[:80],"role":role}
+        request.session["identity"] = {
+            "id": "google:" + claims["sub"],
+            "name": str(claims.get("name") or "Usuario")[:80],
+            "role": role,
+        }
         return RedirectResponse("/", status_code=303)
 
     @app.get("/api/dashboard")
     def dashboard(request: Request):
-        records = cases(identity(request))
-        return {"records": records[:100], "spend": total_spend(records)}
+        actor = identity(request)
+        return {
+            "records": store.list_cases(actor, limit=100),
+            "spend": total_spend(store.list_orders(actor)),
+        }
 
     @app.get("/api/requests")
     def list_requests(request: Request):
-        return cases(identity(request))[:100]
+        return store.list_cases(identity(request), limit=100)
 
     @app.get("/api/requests/{rid}")
     def get_request(rid: UUID, request: Request):
@@ -232,18 +293,28 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
     @app.post("/api/requests", status_code=201)
     def create_request(body: IntakeBody, request: Request):
         actor = identity(request, "buyer")
-        result = build_graph().invoke({"input":body.model_dump()})
+        result = build_graph().invoke({"input": body.model_dump()})
         chosen = result["recommendation"]
-        record = {"id":str(uuid4()),"status":"AWAITING_APPROVAL" if chosen else "NO_ELIGIBLE_QUOTE",
-                  "requested_by":actor["id"],"request":result["request"],"quotes":result["quotes"],
-                  "recommendation":chosen,"order":None,"events":[actor_event("REQUESTED", actor),
-                  event("EVALUATED", actor="LangGraph / política", eligible=chosen is not None)]}
+        record = {
+            "id": str(uuid4()),
+            "status": "AWAITING_APPROVAL" if chosen else "NO_ELIGIBLE_QUOTE",
+            "requested_by": actor["id"],
+            "request": result["request"],
+            "quotes": result["quotes"],
+            "recommendation": chosen,
+            "order": None,
+            "events": [
+                actor_event("REQUESTED", actor),
+                event("EVALUATED", actor="LangGraph / política", eligible=chosen is not None),
+            ],
+        }
         store.insert(record)
         return record
 
     @app.post("/api/requests/{rid}/decision")
     def decision(rid: UUID, body: DecisionBody, request: Request):
         actor = identity(request, "approver")
+
         def change(record):
             visible(record, actor)
             if record["requested_by"] == actor["id"]:
@@ -252,27 +323,47 @@ def create_app(db_path=None, *, mode=None, origin=None, secret=None, google_id=N
             record["status"] = "APPROVED" if body.approve else "REJECTED"
             record["events"].append(actor_event(record["status"], actor, reason=body.reason))
             return record
+
         return store.change(rid, change)
 
     @app.post("/api/requests/{rid}/order")
     def issue(rid: UUID, request: Request):
         actor = identity(request, "buyer")
+
         def change(record):
             visible(record, actor)
             if record["status"] == "ORDERED":
                 return record["order"]
             require_status(record, "APPROVED")
             quote, data = record["recommendation"], record["request"]
-            record["order"] = {"id":str(uuid4()),"request_id":record["id"],"supplier":quote["supplier"],
-                               "total_cents":quote["total_cents"],"currency":quote["currency"],"quantity":data["quantity"],
-                               "item":data["item"],"simulated":True}
+            record["order"] = {
+                "id": str(uuid4()),
+                "request_id": record["id"],
+                "supplier": quote["supplier"],
+                "total_cents": quote["total_cents"],
+                "currency": quote["currency"],
+                "quantity": data["quantity"],
+                "item": data["item"],
+                "simulated": True,
+            }
             record["status"] = "ORDERED"
             record["events"].append(actor_event("ORDERED", actor))
             return record["order"]
+
         return store.change(rid, change)
 
     @app.get("/api/spend")
     def spending(request: Request):
-        return total_spend(cases(identity(request)))
+        return total_spend(store.list_orders(identity(request)))
+
+    @app.get("/api/policies/documents")
+    def policy_documents(request: Request):
+        identity(request)
+        return {"documents": assistant.documents(), "advisory_only": True}
+
+    @app.post("/api/policies/ask")
+    def ask_policies(body: PolicyQuestionBody, request: Request):
+        identity(request)
+        return assistant.ask(body.question)
 
     return app
