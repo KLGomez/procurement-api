@@ -1,10 +1,16 @@
 # API de compras
 
-FastAPI y LangGraph validan solicitudes y aplican las políticas de homologación, plazo y presupuesto. La API es propietaria de los casos, aprobaciones, auditoría y órdenes simuladas. Solo consulta precios y condiciones de [cotizaciones](https://github.com/KLGomez/procurement-quotes) por HTTP. El [portal](https://github.com/KLGomez/procurement-web) se compila por separado.
+Servicio **FastAPI y LangGraph (v0.5.0)** que valida solicitudes de compra, aplica reglas deterministas de homologación, plazo y presupuesto, gestiona aprobaciones con separación de funciones (SoD), emite órdenes simuladas idempotentes y ofrece un asistente RAG **solo asesor** sobre políticas ficticias.
 
-## Desarrollo local con PowerShell y Python 3.12
+- **Documentación de arquitectura y diagramas:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Catálogo sintético:** [procurement-quotes](https://github.com/KLGomez/procurement-quotes)
+- **Portal web:** [procurement-web](https://github.com/KLGomez/procurement-web)
 
-Iniciar cotizaciones en el puerto 8001. En un entorno virtual activo ejecutar
+> Todos los precios, proveedores, órdenes y políticas son sintéticos. No hay pagos ni compras reales. El contenedor solo ejecuta `app.portal:create_app --factory` (la API histórica `app.main` y `app.agent_flow` se conservan únicamente para pruebas locales).
+
+## Arranque local en Windows PowerShell (Python 3.12)
+
+Iniciá primero `procurement-quotes` en el puerto `8001`. Luego, desde un entorno virtual activo en `procurement-api`:
 
 ```powershell
 python -m pip install -r requirements-dev.txt
@@ -14,31 +20,67 @@ $env:QUOTES_URL = "http://127.0.0.1:8001"
 python -m uvicorn app.portal:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-Abrir el portal desde Vite. SQLite local usa procurement-web.db. Ejecutar `python -m unittest discover -s tests` con cotizaciones simuladas o definir LIVE_QUOTES=1 para probar el servicio real. TEST_DATABASE_URL solo admite una base PostgreSQL descartable para las pruebas de test_workflow.py.
+Por defecto SQLite local usa `procurement-web.db`. Para probar con el portal, ejecutá Vite en `procurement-web` (`http://127.0.0.1:5173`).
 
-## Alojamiento opcional
+## Endpoints principales (`app.portal`)
 
-Usar el Dockerfile con Render, ruta de salud /api/health. Configurar QUOTES_URL con el origen HTTPS del catálogo y DATABASE_URL con PostgreSQL persistente de Neon y TLS. Usar PROCUREMENT_AUTH_MODE=google y PROCUREMENT_ORIGIN con el origen HTTPS exacto del portal. Registrar ese origen seguido de /api/auth/google/callback en Google. Configurar solo en el servidor GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, PROCUREMENT_SESSION_SECRET aleatoria de al menos 32 caracteres y PROCUREMENT_GOOGLE_ROLES como objeto JSON de identificadores sub a buyer o approver. Se necesitan dos cuentas distintas. No publicar el modo demo ni la API histórica app.main. El catálogo gratuito puede tardar en despertar. Si se recibe 503, esperar y volver a intentar.
+### Autenticación y salud
+- `GET /api/health`: estado del servicio (`{"status": "ok", "simulation": true}`).
+- `GET /api/auth/session`: usuario actual y modo (`demo` o `google`).
+- `POST /api/auth/demo`: inicia sesión con `buyer` o `approver` (solo en modo `demo` y loopback).
+- `GET /api/auth/google` y `GET /api/auth/google/callback`: flujo OIDC con PKCE S256 y `prompt="select_account"`.
+- `POST /api/auth/logout`: limpia la sesión.
 
-El CLI y app.main se conservan para las pruebas históricas. El contenedor solo arranca app.portal. No hay pagos ni compras reales.
+### Negocio y analítica (autenticados)
+- `GET /api/dashboard`: expedientes visibles (`limit=100`) y gasto agregado DuckDB.
+- `GET /api/requests` y `GET /api/requests/{rid}`: listado y detalle (un `buyer` solo ve sus solicitudes; otros IDs responden `404`).
+- `POST /api/requests` *(solo `buyer`)*: valida con LangGraph (`intake -> compare_and_apply_policy`), consulta `QUOTES_URL` y guarda en `AWAITING_APPROVAL` o `NO_ELIGIBLE_QUOTE`.
+- `POST /api/requests/{rid}/decision` *(solo `approver` distinto de `requested_by`)*: aprueba o rechaza con motivo escrito (`APPROVED` / `REJECTED`).
+- `POST /api/requests/{rid}/order` *(solo `buyer` dueño)*: emite orden simulada idempotente desde `APPROVED` a `ORDERED`.
+- `GET /api/spend`: gasto simulado agrupado por `(supplier, currency)` en DuckDB.
 
-## Asistente de políticas con RAG (solo asesor)
+### Asistente RAG de políticas (solo asesor)
+Respaldado por tres documentos ficticios en `app/policies/`: `politica_compras.md`, `matriz_aprobaciones.md` y `requisitos_proveedores.md`.
 
-La API incluye un asistente RAG en `app/rag.py` respaldado por tres documentos ficticios en `app/policies/`:
+- `GET /api/policies/documents`: lista documentos y secciones indexadas (`advisory_only: true`).
+- `POST /api/policies/ask`: recibe `{"question": "..."}` (3–500 caracteres) y devuelve `answer`, `grounded`, `advisory_only: true`, `mode` (`"local_extractive"` o `"llm"`) y `citations` exactas (`document`, `title`, `section`, `excerpt`, `score`). Sin respaldo documental responde `grounded: false` y `citations: []`. Nunca modifica expedientes.
 
-- `politica_compras.md` (alcance, criterio de selección, separación de funciones e idempotencia).
-- `matriz_aprobaciones.md` (bandas de aprobación por monto en USD y registro de rechazos).
-- `requisitos_proveedores.md` (homologación obligatoria, documentación, plazos y exclusiones).
+## Variables de entorno
 
-Endpoints autenticados (`buyer` o `approver`):
+| Variable | Uso | Obligatoria |
+| --- | --- | --- |
+| `PROCUREMENT_AUTH_MODE` | `google` (por defecto) o `demo` (solo loopback HTTP). | Sí en prod |
+| `PROCUREMENT_ORIGIN` | Origen exacto del portal (HTTPS en modo `google`, loopback HTTP en `demo`). | Sí |
+| `QUOTES_URL` | Origen del catálogo `procurement-quotes` (default local `http://127.0.0.1:8001`). | Sí en prod |
+| `DATABASE_URL` | URL PostgreSQL (`postgresql://...`, ej. Neon con TLS) o ruta SQLite (default `procurement-web.db`). | Sí en prod |
+| `PROCUREMENT_SESSION_SECRET` | Clave aleatoria de >= 32 caracteres para firmar la cookie `procurement_session`. | Sí en `google` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Credenciales OAuth de Google (callback `{PROCUREMENT_ORIGIN}/api/auth/google/callback`). | Sí en `google` |
+| `PROCUREMENT_GOOGLE_ROLES` | Objeto JSON que mapea `sub` de Google a `"buyer"` o `"approver"` (dos cuentas distintas). | Sí en `google` |
+| `POLICY_LLM_API_URL` | Endpoint opcional compatible con OpenAI Chat Completions para redactar respuestas RAG. | No |
+| `POLICY_LLM_API_KEY` | API key opcional del proveedor LLM (solo servidor). | No |
+| `POLICY_LLM_MODEL` | Identificador del modelo LLM opcional. | No |
 
-- `GET /api/policies/documents`: lista los documentos y secciones indexadas.
-- `POST /api/policies/ask`: recibe `{"question": "..."}` y devuelve la respuesta con citas exactas (`document`, `title`, `section`, `excerpt`, `score`), `grounded` y `advisory_only: true`. Si no hay respaldo documental, responde que no encontró respaldo (`grounded: false`, `citations: []`). El asistente **solo explica**; las reglas deterministas del orquestador siguen tomando todas las decisiones.
+> Si las tres variables `POLICY_LLM_*` están definidas, el RAG usa el LLM con `temperature=0` únicamente cuando hay citas; ante cualquier error HTTP o de formato vuelve de forma segura al modo `local_extractive`.
 
-Por defecto funciona sin credenciales externas en modo extractivo local (`mode: "local_extractive"`). Para usar un LLM compatible con OpenAI Chat Completions de forma opcional, definir en el servidor `POLICY_LLM_API_URL`, `POLICY_LLM_API_KEY` y `POLICY_LLM_MODEL`. Si el proveedor no responde, vuelve de forma segura al modo extractivo citado.
+## Pruebas (SQLite, PostgreSQL y catálogo real)
 
-Ejemplo de pruebas locales incluidas en `tests/test_rag.py`:
+```powershell
+# Suite completa con SQLite y catálogo simulado
+python -m unittest discover -s tests -v
 
-1. **Un documento:** «¿Quién tiene que aprobar la compra de 20 notebooks por USD 16.000?»
-2. **Dos fuentes:** «Si compro 20 notebooks por USD 16.000 a un proveedor no homologado, ¿quién aprueba y puede recibir la orden?»
-3. **Sin respaldo:** «¿Cuál es la política de viáticos para viajes internacionales en avión?»
+# Pruebas de persistencia y portal contra una base PostgreSQL descartable
+$env:TEST_DATABASE_URL = "postgresql://usuario:clave@localhost:5432/procurement_test"
+python -m unittest discover -s tests -p test_workflow.py -v
+python -m unittest discover -s tests -p test_portal.py -v
+
+# Pruebas contra el servicio procurement-quotes real (por ejemplo en http://127.0.0.1:8001)
+$env:LIVE_QUOTES = "1"
+$env:QUOTES_URL = "http://127.0.0.1:8001"
+python -m unittest discover -s tests -v
+```
+
+*(Limpiá `TEST_DATABASE_URL` y `LIVE_QUOTES` con `Remove-Item Env:TEST_DATABASE_URL` / `Remove-Item Env:LIVE_QUOTES` si querés volver al modo simulado por defecto. `TEST_DATABASE_URL` limpia datos en `test_portal.py`: usar solo una base descartable.)*
+
+## Despliegue opcional
+
+Usar el `Dockerfile` (imagen `python:3.12-slim-bookworm`, usuario no root `appuser` UID `10001`, puerto `${PORT:-8000}`) en Render u otro PaaS Docker con ruta de salud `/api/health`. Configurar `DATABASE_URL` (PostgreSQL con TLS, ej. Neon), `QUOTES_URL` (HTTPS), `PROCUREMENT_AUTH_MODE=google`, `PROCUREMENT_ORIGIN` (HTTPS exacto del portal), credenciales Google y `PROCUREMENT_GOOGLE_ROLES` solo en el servidor. No publicar el modo `demo` ni `app.main`. Si el catálogo gratuito está despertando y responde `503`, esperar y reintentar.
