@@ -1,4 +1,5 @@
 import os
+import logging
 import time
 
 import httpx
@@ -16,6 +17,7 @@ class Offer(BaseModel):
 
 def offers() -> list[Offer]:
     base = os.getenv("QUOTES_URL", "http://127.0.0.1:8001").rstrip("/")
+    started = time.perf_counter()
     try:
         # Render puede tardar cerca de un minuto en reactivar el catálogo.
         # Solo se repite el GET, nunca la creación de la solicitud.
@@ -25,7 +27,7 @@ def offers() -> list[Offer]:
                                      timeout=httpx.Timeout(seconds, connect=5))
                 if attempt or response.status_code not in (502, 503, 504):
                     break
-            except (httpx.TimeoutException, httpx.ConnectError):
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
                 if attempt:
                     raise
             time.sleep(1)
@@ -33,3 +35,7 @@ def offers() -> list[Offer]:
         return TypeAdapter(list[Offer]).validate_json(response.content)
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(503, "Cotizaciones no disponibles. Intentá de nuevo.") from exc
+    finally:
+        logging.getLogger("uvicorn.error").info(
+            "catalog duration_ms=%.1f attempts=%d", (time.perf_counter() - started) * 1000, attempt + 1
+        )

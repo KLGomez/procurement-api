@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 import base64
 import json
 import os
@@ -57,6 +59,65 @@ class PortalTest(CatalogTest):
     def _signed_cookie(self, secret, payload):
         signer = TimestampSigner(secret)
         return signer.sign(base64.b64encode(json.dumps(payload).encode())).decode()
+
+    def test_migrate_previous_schema_twice_and_read_dashboard_once(self):
+        store = Store(self.db)
+        self.login(self.buyer, "buyer")
+        original = self.create(self.buyer)
+        # Reconstruir las columnas de v0.5 únicamente en la base descartable de pruebas.
+        with store.transaction(write=True) as conn:
+            conn.execute("DROP INDEX idx_case_creation")
+            conn.execute("ALTER TABLE procurement_case DROP COLUMN creation_key")
+            conn.execute("ALTER TABLE procurement_case DROP COLUMN input_hash")
+        store.initialize()
+        store.initialize()
+        with patch.object(store, "transaction", wraps=store.transaction) as transaction:
+            records, orders = store.dashboard({"id": original["requested_by"], "role": "buyer"})
+            self.assertEqual(transaction.call_count, 1)
+        self.assertEqual(records, [original])
+        self.assertEqual(orders, [])
+
+    def test_creation_key_replay_conflict_and_scope(self):
+        self.login(self.buyer, "buyer")
+        headers = {"Idempotency-Key": str(uuid4())}
+        body = dict(text="20 notebooks", budget_cents=1700000, max_delivery_days=10)
+
+        def submit():
+            return self.buyer.post("/api/requests", headers=headers, json=body)
+
+        first = submit()
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertIn("api;dur=", first.headers["server-timing"])
+        with patch("app.portal.build_graph", side_effect=AssertionError):
+            replay = submit()
+            self.assertEqual(replay.status_code, 200)
+            self.assertEqual(replay.json(), first.json())
+            body["max_delivery_days"] = 1
+            self.assertEqual(submit().status_code, 409)
+        self.assertIsNone(Store(self.db).replay("other", headers["Idempotency-Key"], "different"))
+        headers["Idempotency-Key"] = "invalid"
+        self.assertEqual(submit().status_code, 422)
+        headers["Idempotency-Key"] = str(uuid4())
+        body["max_delivery_days"] = 10
+        self.assertNotEqual(submit().json()["id"], first.json()["id"])
+
+    def test_concurrent_creation(self):
+        headers = {"Idempotency-Key": str(uuid4())}
+        body = dict(text="20 notebooks", budget_cents=1700000, max_delivery_days=10)
+        clients = [self.client() for _ in range(4)]
+        for client in clients:
+            self.login(client, "buyer")
+
+        def submit(client):
+            return client.post("/api/requests", headers=headers, json=body)
+
+        with ThreadPoolExecutor(4) as pool:
+            responses = list(pool.map(submit, clients))
+        self.assertEqual(sorted(r.status_code for r in responses), [200, 200, 200, 201])
+        self.assertEqual(len({r.json()["id"] for r in responses}), 1)
+        records = clients[0].get("/api/dashboard").json()["records"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records[0]["events"]), 2)
 
     def test_security_headers_present(self):
         response = self.buyer.get("/api/health")

@@ -1,5 +1,7 @@
 """Authenticated browser entry point. All orders and suppliers are synthetic."""
 import html
+import hashlib
+from time import perf_counter
 import json
 import os
 import secrets
@@ -11,7 +13,7 @@ from uuid import UUID, uuid4
 
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
@@ -175,8 +177,10 @@ def create_app(
         )
     store = Store(db_path or os.getenv("DATABASE_URL") or Path("procurement-web.db"))
     store.initialize()
-    assistant = policy_assistant if policy_assistant is not None else get_policy_assistant()
-    app = FastAPI(title="Procurement Orchestrator", version="0.5.0", docs_url=None, redoc_url=None)
+    def assistant():
+        return policy_assistant if policy_assistant is not None else get_policy_assistant()
+
+    app = FastAPI(title="Procurement Orchestrator", version="0.6.0-alpha.1", docs_url=None, redoc_url=None)
     app.add_middleware(
         SessionMiddleware,
         secret_key=secret,
@@ -188,12 +192,14 @@ def create_app(
 
     @app.middleware("http")
     async def protect_origin(request: Request, call_next):
+        started = perf_counter()
         if mode == "demo" and (request.client is None or request.client.host not in LOOPBACK):
             response = JSONResponse({"detail": "La demo está restringida a la computadora local."}, status_code=403)
         elif request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != origin:
             response = JSONResponse({"detail": "Origen no permitido."}, status_code=403)
         else:
             response = await call_next(request)
+        response.headers.append("Server-Timing", f"api;dur={(perf_counter() - started) * 1000:.1f}")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -277,10 +283,8 @@ def create_app(
     @app.get("/api/dashboard")
     def dashboard(request: Request):
         actor = identity(request)
-        return {
-            "records": store.list_cases(actor, limit=100),
-            "spend": total_spend(store.list_orders(actor)),
-        }
+        records, orders = store.dashboard(actor)
+        return {"records": records, "spend": total_spend(orders)}
 
     @app.get("/api/requests")
     def list_requests(request: Request):
@@ -291,8 +295,19 @@ def create_app(
         return visible(store.read(rid), identity(request))
 
     @app.post("/api/requests", status_code=201)
-    def create_request(body: IntakeBody, request: Request):
+    def create_request(
+        body: IntakeBody, request: Request, response: Response,
+        idempotency_key: UUID | None = Header(default=None),
+    ):
         actor = identity(request, "buyer")
+        key = str(idempotency_key) if idempotency_key else None
+        fingerprint = None
+        if key:
+            fingerprint = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+            existing = store.replay(actor["id"], key, fingerprint)
+            if existing:
+                response.status_code = 200
+                return existing
         result = build_graph().invoke({"input": body.model_dump()})
         chosen = result["recommendation"]
         record = {
@@ -308,8 +323,10 @@ def create_app(
                 event("EVALUATED", actor="LangGraph / política", eligible=chosen is not None),
             ],
         }
-        store.insert(record)
-        return record
+        saved = store.insert(record, key, fingerprint)
+        if saved["id"] != record["id"]:
+            response.status_code = 200
+        return saved
 
     @app.post("/api/requests/{rid}/decision")
     def decision(rid: UUID, body: DecisionBody, request: Request):
@@ -359,11 +376,11 @@ def create_app(
     @app.get("/api/policies/documents")
     def policy_documents(request: Request):
         identity(request)
-        return {"documents": assistant.documents(), "advisory_only": True}
+        return {"documents": assistant().documents(), "advisory_only": True}
 
     @app.post("/api/policies/ask")
     def ask_policies(body: PolicyQuestionBody, request: Request):
         identity(request)
-        return assistant.ask(body.question)
+        return assistant().ask(body.question)
 
     return app

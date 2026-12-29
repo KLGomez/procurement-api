@@ -1,7 +1,7 @@
 """Persistencia transaccional de expedientes en SQLite o PostgreSQL."""
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from fastapi import HTTPException
 
@@ -15,7 +15,7 @@ class Store:
     def transaction(self, write=False):
         if self.postgres:
             import psycopg
-            conn = psycopg.connect(self.target)
+            conn = psycopg.connect(self.target, connect_timeout=10)
         else:
             conn = sqlite3.connect(self.target, timeout=10)
         try:
@@ -45,31 +45,38 @@ class Store:
                 )
                 """
             )
+            columns = {
+                "requested_by": "TEXT", "created_at": "TEXT",
+                "has_order": "INTEGER NOT NULL DEFAULT 0",
+                "creation_key": "TEXT", "input_hash": "TEXT",
+            }
             if self.postgres:
-                conn.execute("ALTER TABLE procurement_case ADD COLUMN IF NOT EXISTS requested_by TEXT")
-                conn.execute("ALTER TABLE procurement_case ADD COLUMN IF NOT EXISTS created_at TEXT")
-                conn.execute("ALTER TABLE procurement_case ADD COLUMN IF NOT EXISTS has_order INTEGER NOT NULL DEFAULT 0")
+                # Una sola ida a Neon para las columnas de todas las versiones.
+                changes = ", ".join(
+                    f"ADD COLUMN IF NOT EXISTS {name} {kind}" for name, kind in columns.items()
+                )
+                conn.execute("ALTER TABLE procurement_case " + changes)
             else:
-                cols = {row[1] for row in conn.execute("PRAGMA table_info(procurement_case)").fetchall()}
-                if "requested_by" not in cols:
-                    conn.execute("ALTER TABLE procurement_case ADD COLUMN requested_by TEXT")
-                if "created_at" not in cols:
-                    conn.execute("ALTER TABLE procurement_case ADD COLUMN created_at TEXT")
-                if "has_order" not in cols:
-                    conn.execute("ALTER TABLE procurement_case ADD COLUMN has_order INTEGER NOT NULL DEFAULT 0")
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(procurement_case)")}
+                for name, kind in columns.items():
+                    if name not in cols:
+                        conn.execute(f"ALTER TABLE procurement_case ADD COLUMN {name} {kind}")
 
-            conn.execute(
+            indexes = [
                 "CREATE INDEX IF NOT EXISTS idx_procurement_case_owner_created "
-                "ON procurement_case (requested_by, created_at DESC)"
-            )
-            conn.execute(
+                "ON procurement_case (requested_by, created_at DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_procurement_case_created "
-                "ON procurement_case (created_at DESC)"
-            )
-            conn.execute(
+                "ON procurement_case (created_at DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_procurement_case_has_order "
-                "ON procurement_case (has_order)"
-            )
+                "ON procurement_case (has_order)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_case_creation "
+                "ON procurement_case (requested_by, creation_key)",
+            ]
+            if self.postgres:
+                conn.execute("; ".join(indexes))
+            else:
+                for sql in indexes:
+                    conn.execute(sql)
 
             stale_rows = self.query(
                 conn, "SELECT id, payload FROM procurement_case WHERE created_at IS NULL"
@@ -86,17 +93,32 @@ class Store:
                     (requested_by, created_at, has_order, row_id),
                 )
 
-    def insert(self, record):
+    def replay(self, owner, key, fingerprint, conn=None):
+        with self.transaction() if conn is None else nullcontext(conn) as db:
+            row = self.query(
+                db, "SELECT input_hash, payload FROM procurement_case WHERE requested_by=? AND creation_key=?",
+                (owner, key),
+            ).fetchone()
+        if row is None:
+            return None
+        if row[0] != fingerprint:
+            raise HTTPException(409, "La clave de solicitud ya se usó con otros datos.")
+        return json.loads(row[1])
+
+    def insert(self, record, key=None, fingerprint=None):
         events = record.get("events") or []
         created_at = events[0]["at"] if events and isinstance(events[0], dict) and events[0].get("at") else ""
         has_order = 1 if record.get("order") else 0
         with self.transaction(write=True) as conn:
-            self.query(
+            inserted = self.query(
                 conn,
-                "INSERT INTO procurement_case (id, payload, requested_by, created_at, has_order) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (record["id"], json.dumps(record), record.get("requested_by"), created_at, has_order),
+                "INSERT INTO procurement_case (id, payload, requested_by, created_at, has_order, creation_key, input_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (requested_by, creation_key) DO NOTHING",
+                (record["id"], json.dumps(record), record.get("requested_by"), created_at, has_order, key, fingerprint),
             )
+            if inserted.rowcount == 0:
+                return self.replay(record["requested_by"], key, fingerprint, conn)
+            return record
 
     def load(self, conn, rid, lock=False):
         suffix = " FOR UPDATE" if lock and self.postgres else ""
@@ -123,8 +145,13 @@ class Store:
             )
             return result
 
-    def list_cases(self, actor, limit=100):
+    def dashboard(self, actor):
         with self.transaction() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" if self.postgres else "BEGIN")
+            return self.list_cases(actor, conn=conn), self.list_orders(actor, conn=conn)
+
+    def list_cases(self, actor, limit=100, conn=None):
+        with self.transaction() if conn is None else nullcontext(conn) as conn:
             if actor["role"] == "approver":
                 rows = self.query(
                     conn,
@@ -141,8 +168,8 @@ class Store:
                 ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
-    def list_orders(self, actor):
-        with self.transaction() as conn:
+    def list_orders(self, actor, conn=None):
+        with self.transaction() if conn is None else nullcontext(conn) as conn:
             if actor["role"] == "approver":
                 rows = self.query(
                     conn,
