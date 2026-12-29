@@ -1,6 +1,6 @@
 # API de compras
 
-Servicio **FastAPI y LangGraph (v0.5.0)** que valida solicitudes de compra, aplica reglas deterministas de homologación, plazo y presupuesto, gestiona aprobaciones con separación de funciones (SoD), emite órdenes simuladas idempotentes y ofrece un asistente RAG **solo asesor** sobre políticas ficticias.
+Servicio **FastAPI y LangGraph (v0.6.0-alpha.1)** que valida solicitudes de compra, aplica reglas deterministas de homologación, plazo y presupuesto, gestiona aprobaciones con separación de funciones (SoD), emite órdenes simuladas idempotentes y ofrece un asistente RAG **solo asesor** sobre políticas ficticias.
 
 - **Documentación de arquitectura y diagramas:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Catálogo sintético:** [procurement-quotes](https://github.com/KLGomez/procurement-quotes)
@@ -88,3 +88,13 @@ Usar el `Dockerfile` (imagen `python:3.12-slim-bookworm`, usuario no root `appus
 ## Licencia
 
 Este proyecto se distribuye bajo la licencia [MIT](LICENSE).
+
+## Operación de la alpha 1
+
+Publicar primero la API y luego el portal. Mantener el catálogo v1 y los planes gratuitos. No hay tareas periódicas de activación.
+
+En POST /api/requests, Idempotency-Key acepta un UUID opcional. Cada comprador tiene su propio espacio de claves. Una creación devuelve 201, una repetición devuelve 200 con el expediente actual y un cambio de datos con la misma clave devuelve 409. Sin cabecera cada envío crea un expediente independiente. El índice único protege la escritura concurrente aunque dos peticiones simultáneas puedan consultar el catálogo.
+
+Al iniciar se agregan creation_key e input_hash opcionales y un índice único por comprador y clave. Las filas anteriores mantienen ambos campos nulos. Para volver atrás, retirar primero el portal nuevo y conservar las columnas. La versión anterior ignora las claves.
+
+Server-Timing informa la duración en la API en ms. El registro de cotizaciones incluye duration_ms y attempts (incluye espera y reintento). Comparar con el tiempo observado en el navegador para distinguir el arranque de la atención de la petición. El tablero usa una conexión y una instantánea para expedientes y gasto. El asistente se inicializa al consultarlo.
